@@ -1,4 +1,4 @@
-// FLIGHT GAME - STEP 6: rings, score, crash and restart
+// FLIGHT GAME - STEP 7: battleships, bombs, bullets, smoke and health
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -33,10 +33,42 @@ struct Ring {
 };
 Ring rings[NUM_RINGS];
 
+// ---- battle ----
+const float PLANE_SCALE = 0.5f;     // the plane is drawn at half its size
+const float GRAV = 25;              // how fast bombs fall
+const float BULLET_SPEED = 45;
+const int   SHIP_HP = 3;            // bomb hits needed to sink a ship
+
+float health = 100;                 // plane life: 0 = shot down
+const char *endMsg = "CRASHED!";    // text shown when the game ends
+float bombCooldown = 0;             // seconds until the next bomb is allowed
+float hitFlash = 0;                 // red flash on screen after being hit
+bool  dropKey = false;              // is SPACE held?
+
+const int NUM_SHIPS = 6;
+struct Ship { float x, z, heading; int hp; float sink; float fireTimer; };
+Ship ships[NUM_SHIPS];
+int shipsTotal = 0, shipsDestroyed = 0;
+
+struct Bomb   { float x, y, z, vx, vy, vz; bool alive; };
+const int MAX_BOMBS = 20;
+Bomb bombs[MAX_BOMBS];
+
+struct Bullet { float x, y, z, vx, vy, vz, life; bool alive; };
+const int MAX_BULLETS = 80;
+Bullet bullets[MAX_BULLETS];
+
+struct Particle { float x, y, z, vx, vy, vz, life, maxLife, size, grow, r, g, b; bool alive; };
+const int MAX_PARTICLES = 800;
+Particle particles[MAX_PARTICLES];
+
 bool up, down, left_, right_, faster, slower;   // is this key held right now?
 int lastTime = 0;               // time of the previous update, in ms
 
 void buildWorld();    // defined further down; init() needs to know it exists
+void getForward(float &dx, float &dy, float &dz);
+void drawPart(float x, float y, float z, float w, float h, float l,
+              float r, float g, float b);
 
 // One-time settings
 void init() {
@@ -143,6 +175,211 @@ void buildWorld() {
     glEndList();
 }
 
+// ---------------------------------------------------------------
+//  BATTLE: ships, bombs, bullets, smoke
+// ---------------------------------------------------------------
+float randf(float a, float b) { return a + (b - a) * (rand() / (float)RAND_MAX); }
+
+// Create one particle (a puff of smoke or a spark) in the first free slot
+void spawnParticle(float x, float y, float z, float vx, float vy, float vz,
+                   float life, float size, float grow, float r, float g, float b) {
+    for (int i = 0; i < MAX_PARTICLES; i++) {
+        if (particles[i].alive) continue;
+        Particle &p = particles[i];
+        p.x = x;  p.y = y;  p.z = z;
+        p.vx = vx;  p.vy = vy;  p.vz = vz;
+        p.life = life;  p.maxLife = life;
+        p.size = size;  p.grow = grow;
+        p.r = r;  p.g = g;  p.b = b;
+        p.alive = true;
+        return;
+    }
+}
+
+// grey smoke that rises slowly and grows
+void emitSmoke(float x, float y, float z, float scale) {
+    float c = randf(0.12f, 0.3f);
+    spawnParticle(x, y, z, randf(-0.8f, 0.8f), randf(3, 5), randf(-0.8f, 0.8f),
+                  randf(2.5f, 4.0f), 1.0f * scale, 0.9f * scale, c, c, c);
+}
+
+// fire: orange sparks flying out in all directions
+void emitBurst(float x, float y, float z, int count, float power) {
+    for (int i = 0; i < count; i++)
+        spawnParticle(x, y, z,
+                      randf(-1, 1) * power, randf(0.2f, 1) * power, randf(-1, 1) * power,
+                      randf(0.4f, 0.9f), 1.0f, -0.6f, 1.0f, randf(0.3f, 0.8f), 0.1f);
+}
+
+// Put the ships in deep water, far from each other and from the start
+void placeShips() {
+    srand(21);
+    int n = 0;
+    for (int tries = 0; tries < 5000 && n < NUM_SHIPS; tries++) {
+        float x = randf(-180, 180);
+        float z = randf(-180, 180);
+        bool ok = getHeight(x, z) < -4 && getHeight(x + 12, z) < -2 && getHeight(x - 12, z) < -2
+               && getHeight(x, z + 12) < -2 && getHeight(x, z - 12) < -2;     // deep water all around
+        for (int j = 0; j < n; j++)
+            if (fabs(x - ships[j].x) + fabs(z - ships[j].z) < 60) ok = false;  // not too close together
+        if (fabs(x + 28) + fabs(z + 106) < 70) ok = false;                     // not at the start
+        if (!ok) continue;
+        ships[n].x = x;
+        ships[n].z = z;
+        ships[n].heading = randf(0, 360);
+        ships[n].hp = SHIP_HP;
+        ships[n].sink = 0;
+        ships[n].fireTimer = randf(1, 3);
+        n++;
+    }
+    shipsTotal = n;
+    for (; n < NUM_SHIPS; n++) {                 // unused slots: already sunk, hidden
+        ships[n].x = ships[n].z = 0;  ships[n].hp = 0;  ships[n].sink = 10;
+    }
+    srand(glutGet(GLUT_ELAPSED_TIME));           // from now on, truly random numbers
+}
+
+void damageShip(int i) {
+    ships[i].hp--;
+    emitBurst(ships[i].x, 3, ships[i].z, 25, 8);
+    if (ships[i].hp <= 0) {
+        shipsDestroyed++;
+        emitBurst(ships[i].x, 3, ships[i].z, 60, 12);
+    }
+}
+
+// SPACE: drop a bomb. It starts with the plane's own velocity.
+void dropBomb() {
+    if (bombCooldown > 0 || state != PLAYING) return;
+    for (int i = 0; i < MAX_BOMBS; i++) {
+        if (bombs[i].alive) continue;
+        float fx, fy, fz;
+        getForward(fx, fy, fz);
+        bombs[i].x = px;  bombs[i].y = py - 0.6f;  bombs[i].z = pz;
+        bombs[i].vx = fx * speed;
+        bombs[i].vy = fy * speed;
+        bombs[i].vz = fz * speed;
+        bombs[i].alive = true;
+        bombCooldown = 0.5f;
+        return;
+    }
+}
+
+void updateBombs(float dt) {
+    for (int i = 0; i < MAX_BOMBS; i++) {
+        Bomb &b = bombs[i];
+        if (!b.alive) continue;
+        b.vy -= GRAV * dt;                       // gravity pulls it down
+        b.x += b.vx * dt;  b.y += b.vy * dt;  b.z += b.vz * dt;
+
+        bool done = false;
+        if (b.y < 3.5f) {                        // low enough to hit a deck?
+            for (int k = 0; k < NUM_SHIPS; k++) {
+                if (ships[k].hp <= 0) continue;
+                float dx = b.x - ships[k].x, dz = b.z - ships[k].z;
+                if (sqrt(dx * dx + dz * dz) < 7.5f) {
+                    damageShip(k);
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if (!done) {                             // or the ground / sea?
+            float g = getHeight(b.x, b.z);
+            if (g < 0) g = 0;
+            if (b.y <= g) {
+                emitBurst(b.x, g + 0.3f, b.z, 6, 3);
+                done = true;
+            }
+        }
+        if (done) b.alive = false;
+    }
+}
+
+// A ship shoots at where it thinks the plane will be
+void fireBullet(Ship &s) {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (bullets[i].alive) continue;
+        float mx = s.x, my = 4.0f, mz = s.z;                 // gun position
+        float fx, fy, fz;
+        getForward(fx, fy, fz);
+        float dist = sqrt((px - mx) * (px - mx) + (py - my) * (py - my) + (pz - mz) * (pz - mz));
+        float t = dist / BULLET_SPEED;                       // time the bullet needs to arrive
+        float tx = px + fx * speed * t * 0.8f + randf(-4, 4);   // aim ahead of the plane, not perfectly
+        float ty = py + fy * speed * t * 0.8f + randf(-4, 4);
+        float tz = pz + fz * speed * t * 0.8f + randf(-4, 4);
+        float len = sqrt((tx - mx) * (tx - mx) + (ty - my) * (ty - my) + (tz - mz) * (tz - mz));
+        bullets[i].x = mx;  bullets[i].y = my;  bullets[i].z = mz;
+        bullets[i].vx = (tx - mx) / len * BULLET_SPEED;
+        bullets[i].vy = (ty - my) / len * BULLET_SPEED;
+        bullets[i].vz = (tz - mz) / len * BULLET_SPEED;
+        bullets[i].life = 4;
+        bullets[i].alive = true;
+        emitBurst(mx, my, mz, 4, 3);                         // muzzle flash
+        return;
+    }
+}
+
+void updateShips(float dt) {
+    for (int i = 0; i < NUM_SHIPS; i++) {
+        Ship &s = ships[i];
+        if (s.hp <= 0 && s.sink < 8) s.sink += 1.2f * dt;    // sunk ships slowly go down
+
+        int damage = SHIP_HP - s.hp;                         // 0 = fine, 3 = destroyed
+        if (damage > 0 && s.sink < 6) {                      // damaged: smoke from the funnel
+            if (randf(0, 1) < damage * 10 * dt) {
+                float h = s.heading * 3.14159f / 180;
+                emitSmoke(s.x - 1.5f * sin(h), 3.6f - s.sink, s.z - 1.5f * cos(h), 1.0f + 0.3f * damage);
+            }
+        }
+        if (s.hp <= 0) continue;
+
+        s.fireTimer -= dt;                                   // alive: shoot if the plane is near
+        float dx = px - s.x, dy = py - 4, dz = pz - s.z;
+        if (state == PLAYING && s.fireTimer <= 0 && sqrt(dx*dx + dy*dy + dz*dz) < 100) {
+            fireBullet(s);
+            s.fireTimer = 1.2f + randf(0, 0.6f);
+        }
+    }
+}
+
+void updateBullets(float dt) {
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        Bullet &b = bullets[i];
+        if (!b.alive) continue;
+        b.x += b.vx * dt;  b.y += b.vy * dt;  b.z += b.vz * dt;
+        b.life -= dt;
+        float g = getHeight(b.x, b.z);
+        if (g < 0) g = 0;
+        if (b.life <= 0 || b.y < g) { b.alive = false; continue; }
+
+        float dx = b.x - px, dy = b.y - py, dz = b.z - pz;   // did it hit the plane?
+        if (state == PLAYING && sqrt(dx*dx + dy*dy + dz*dz) < 2.0f) {
+            b.alive = false;
+            health -= 10;
+            hitFlash = 0.3f;
+            emitBurst(px, py, pz, 12, 5);
+            if (health <= 0) {
+                health = 0;
+                state = CRASHED;
+                endMsg = "SHOT DOWN!";
+            }
+        }
+    }
+}
+
+void updateParticles(float dt) {
+    for (int i = 0; i < MAX_PARTICLES; i++) {
+        Particle &p = particles[i];
+        if (!p.alive) continue;
+        p.life -= dt;
+        if (p.life <= 0) { p.alive = false; continue; }
+        p.x += p.vx * dt;  p.y += p.vy * dt;  p.z += p.vz * dt;
+        p.size += p.grow * dt;
+        if (p.size < 0.1f) p.size = 0.1f;
+    }
+}
+
 // Start (or restart) the whole game
 void resetGame() {
     const float R = 110;                          // the rings sit on a circle of radius 110
@@ -167,7 +404,7 @@ void resetGame() {
     if (g < 0) g = 0;
     py = g + 18;
     yaw = atan2(-cos(t), -sin(t)) * 180 / 3.14159f;
-    pitch = 0;  roll = 0;  speed = 8;
+    pitch = 0;  roll = 0;  speed = 14;
     up = down = left_ = right_ = faster = slower = false;
 
     // remember which side of each ring we are on
@@ -180,6 +417,18 @@ void resetGame() {
     score = 0;
     playTime = 0;
     snapCamera = true;
+
+    // battle
+    health = 100;
+    endMsg = "CRASHED!";
+    bombCooldown = 0;
+    hitFlash = 0;
+    dropKey = false;
+    shipsDestroyed = 0;
+    for (int i = 0; i < MAX_BOMBS; i++)     bombs[i].alive = false;
+    for (int i = 0; i < MAX_BULLETS; i++)   bullets[i].alive = false;
+    for (int i = 0; i < MAX_PARTICLES; i++) particles[i].alive = false;
+    placeShips();
 }
 
 // Draw all rings that are not collected yet
@@ -212,6 +461,16 @@ void drawHUD() {
     glMatrixMode(GL_MODELVIEW);   glPushMatrix();  glLoadIdentity();
     glDisable(GL_DEPTH_TEST);                     // the text must be on top of everything
 
+    if (hitFlash > 0) {                           // red flash when we are hit
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(1, 0, 0, hitFlash * 1.2f);
+        glBegin(GL_QUADS);
+            glVertex2f(0, 0);  glVertex2f(winW, 0);  glVertex2f(winW, winH);  glVertex2f(0, winH);
+        glEnd();
+        glDisable(GL_BLEND);
+    }
+
     float ground = getHeight(px, pz);
     if (ground < 0) ground = 0;
 
@@ -221,10 +480,28 @@ void drawHUD() {
     sprintf(buf, "Time: %.1f s", playTime);             drawText(20, winH - 55, buf);
     sprintf(buf, "Speed: %.0f", speed);                 drawText(20, winH - 80, buf);
     sprintf(buf, "Height: %.0f", py - ground);          drawText(20, winH - 105, buf);
+    sprintf(buf, "Ships: %d / %d", shipsDestroyed, shipsTotal);   drawText(20, winH - 130, buf);
+    sprintf(buf, "Health: %.0f", health);               drawText(20, winH - 155, buf);
+
+    // health bar: grey background, coloured fill (green -> red)
+    glColor3f(0.2f, 0.2f, 0.2f);
+    glBegin(GL_QUADS);
+        glVertex2f(20, winH - 180);  glVertex2f(220, winH - 180);
+        glVertex2f(220, winH - 166); glVertex2f(20, winH - 166);
+    glEnd();
+    glColor3f(1 - health / 100, health / 100, 0.1f);
+    glBegin(GL_QUADS);
+        glVertex2f(20, winH - 180);  glVertex2f(20 + 2 * health, winH - 180);
+        glVertex2f(20 + 2 * health, winH - 166); glVertex2f(20, winH - 166);
+    glEnd();
+
+    glColor3f(0.9f, 0.9f, 0.9f);
+    drawText(20, 20, "SPACE = bomb    Arrows = steer    W/S = speed    R = restart");
 
     if (state == CRASHED) {
         glColor3f(1.0f, 0.2f, 0.2f);
-        drawText(winW / 2 - 140, winH / 2 + 20, "CRASHED!  Press R to restart");
+        sprintf(buf, "%s  Press R to restart", endMsg);
+        drawText(winW / 2 - 140, winH / 2 + 20, buf);
     }
     if (state == WON) {
         glColor3f(1.0f, 0.9f, 0.1f);
@@ -273,6 +550,104 @@ void drawPlane() {
     drawPart(  0,     1.0,   2.1,   0.15, 1.3,  0.8,   0.9,  0.2,  0.2 ); // tail fin
 }
 
+// A battleship, built from boxes like the plane. It lies along its own z axis.
+void drawShip(Ship &s) {
+    glPushMatrix();
+        glTranslatef(s.x, -s.sink, s.z);
+        glRotatef(s.heading, 0, 1, 0);
+        //       x    y     z     w    h    l     colour
+        drawPart(0,  0.4f,  0,    4.0f, 1.6f, 14,  0.45f, 0.47f, 0.50f);   // hull
+        drawPart(0,  0.4f, -8,    2.4f, 1.4f, 2.5f, 0.45f, 0.47f, 0.50f);  // bow
+        drawPart(0,  1.35f, 0,    3.4f, 0.2f, 12,  0.30f, 0.32f, 0.35f);   // deck
+        drawPart(0,  2.5f,  1.5f, 2.0f, 2.2f, 3.0f, 0.60f, 0.62f, 0.65f);  // bridge
+        drawPart(0,  4.0f,  1.5f, 1.2f, 1.0f, 1.6f, 0.60f, 0.62f, 0.65f);  // bridge top
+        drawPart(0,  3.6f, -1.5f, 0.9f, 1.6f, 0.9f, 0.20f, 0.20f, 0.20f);  // funnel
+        drawPart(0,  1.9f, -4.5f, 1.6f, 0.8f, 1.6f, 0.40f, 0.42f, 0.45f);  // front gun turret
+        drawPart(0,  2.0f, -6.0f, 0.25f, 0.25f, 2.6f, 0.20f, 0.20f, 0.20f);// front barrel
+        drawPart(0,  1.9f,  5.0f, 1.6f, 0.8f, 1.6f, 0.40f, 0.42f, 0.45f);  // rear gun turret
+        drawPart(0,  2.0f,  6.5f, 0.25f, 0.25f, 2.6f, 0.20f, 0.20f, 0.20f);// rear barrel
+    glPopMatrix();
+}
+
+void drawShips() {
+    for (int i = 0; i < NUM_SHIPS; i++)
+        if (ships[i].sink < 7) drawShip(ships[i]);
+}
+
+void drawBombs() {
+    glColor3f(0.1f, 0.1f, 0.1f);
+    for (int i = 0; i < MAX_BOMBS; i++) {
+        if (!bombs[i].alive) continue;
+        glPushMatrix();
+            glTranslatef(bombs[i].x, bombs[i].y, bombs[i].z);
+            glutSolidSphere(0.4, 8, 6);
+        glPopMatrix();
+    }
+}
+
+void drawBullets() {
+    glColor3f(1.0f, 0.9f, 0.2f);
+    for (int i = 0; i < MAX_BULLETS; i++) {
+        if (!bullets[i].alive) continue;
+        glPushMatrix();
+            glTranslatef(bullets[i].x, bullets[i].y, bullets[i].z);
+            glutSolidSphere(0.4, 6, 4);
+        glPopMatrix();
+    }
+}
+
+// Smoke and fire. Drawn last, half transparent (blending).
+void drawParticles() {
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);                     // transparent things must not hide other things
+    for (int i = 0; i < MAX_PARTICLES; i++) {
+        Particle &p = particles[i];
+        if (!p.alive) continue;
+        float cdx = p.x - camX, cdy = p.y - camY, cdz = p.z - camZ;
+        if (cdx * cdx + cdy * cdy + cdz * cdz < 16) continue;   // too close to the camera: skip
+        float alpha = p.life / p.maxLife;      // fades out as it gets old
+        if (p.r < 0.5f) alpha *= 0.7f;         // smoke is a bit see-through
+        glColor4f(p.r, p.g, p.b, alpha);
+        glPushMatrix();
+            glTranslatef(p.x, p.y, p.z);
+            glutSolidSphere(p.size * 0.5f, 10, 8);
+        glPopMatrix();
+    }
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+}
+
+// Bomb sight: a red circle on the ground where a bomb dropped NOW would land
+void drawBombSight() {
+    float fx, fy, fz;
+    getForward(fx, fy, fz);
+    float vx = fx * speed, vy = fy * speed, vz = fz * speed;
+    float g = 0, lx = px, lz = pz;
+    for (int k = 0; k < 2; k++) {                          // 2 rounds: the ground height depends on the landing spot
+        float h = py - 0.6f - g;
+        if (h < 0.1f) h = 0.1f;
+        float t = (vy + sqrt(vy * vy + 2 * GRAV * h)) / GRAV;   // fall time (from the bomb equation)
+        lx = px + vx * t;
+        lz = pz + vz * t;
+        g = getHeight(lx, lz);
+        if (g < 0) g = 0;
+    }
+    glColor3f(1.0f, 0.1f, 0.1f);
+    glLineWidth(2);
+    glBegin(GL_LINE_LOOP);
+    for (int i = 0; i < 24; i++) {
+        float a = i * 3.14159f * 2 / 24;
+        glVertex3f(lx + 4 * cos(a), g + 0.4f, lz + 4 * sin(a));
+    }
+    glEnd();
+    glBegin(GL_LINES);
+        glVertex3f(lx - 2, g + 0.4f, lz);  glVertex3f(lx + 2, g + 0.4f, lz);
+        glVertex3f(lx, g + 0.4f, lz - 2);  glVertex3f(lx, g + 0.4f, lz + 2);
+    glEnd();
+    glLineWidth(1);
+}
+
 // Draws one frame
 void display() {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -282,22 +657,28 @@ void display() {
     float fx, fy, fz;
     getForward(fx, fy, fz);
     gluLookAt(camX, camY, camZ,                          // eye
-              px + fx * 6, py + fy * 6, pz + fz * 6,     // target
+              px + fx * 3.5f, py + fy * 3.5f, pz + fz * 3.5f,   // target
               0, 1, 0);                                  // up
 
     // the whole world: one call replays everything recorded in buildWorld()
     glCallList(worldList);
     drawRings();
+    drawShips();
+    drawBombs();
+    drawBullets();
+    if (state == PLAYING) drawBombSight();
 
     // the plane
     glPushMatrix();
         glTranslatef(px, py, pz);       // 4th: move it to its position
         glRotatef(yaw,   0, 1, 0);      // 3rd: turn it left or right
         glRotatef(pitch, 1, 0, 0);      // 2nd: tilt the nose up or down
-        glRotatef(roll,  0, 0, 1);      // 1st: lean the wings
+        glRotatef(roll,  0, 0, 1);      // 2nd: lean the wings
+        glScalef(PLANE_SCALE, PLANE_SCALE, PLANE_SCALE);   // 1st: make it half size
         drawPlane();
     glPopMatrix();
 
+    drawParticles();
     drawHUD();
 
     glutSwapBuffers();
@@ -323,6 +704,8 @@ void update(int value) {
 
     // after a crash nothing moves any more (until R is pressed)
     if (state == CRASHED) {
+        if (hitFlash > 0) hitFlash -= dt;    // the red flash must still fade out
+        updateParticles(dt);                 // smoke and fire keep moving
         glutPostRedisplay();
         glutTimerFunc(16, update, 0);
         return;
@@ -339,8 +722,8 @@ void update(int value) {
     // 2. keep the values sensible
     if (pitch >  60) pitch =  60;
     if (pitch < -60) pitch = -60;
-    if (speed > 25) speed = 25;
-    if (speed <  3) speed =  3;
+    if (speed > 35) speed = 35;
+    if (speed <  5) speed =  5;
 
     // 3. angles -> direction the nose is pointing
     float dx, dy, dz;
@@ -354,12 +737,12 @@ void update(int value) {
     // 5. stay inside the world
     float ground = getHeight(px, pz);
     if (ground < 0) ground = 0;              // over the sea, the "floor" is the water
-    if (py < ground + 1.0f) {
+    if (py < ground + 0.6f) {
         if (state == PLAYING) {
             state = CRASHED;                 // we touched the ground: game over
-            py = ground + 1.0f;
+            py = ground + 0.6f;
         } else {
-            py = ground + 1.5f;              // after winning, just glide over the hills
+            py = ground + 1.0f;              // after winning, just glide over the hills
         }
     }
     if (py > 90) py = 90;
@@ -389,6 +772,17 @@ void update(int value) {
     if (pz >  200) { pz = -200; snapCamera = true; }
     if (pz < -200) { pz =  200; snapCamera = true; }
 
+    // battle: bombs, ships, bullets and smoke
+    bombCooldown -= dt;
+    if (hitFlash > 0) hitFlash -= dt;
+    if (dropKey) dropBomb();
+    updateBombs(dt);
+    updateShips(dt);
+    updateBullets(dt);
+    if (health < 40 && state == PLAYING && randf(0, 1) < 0.5f)     // a damaged plane smokes
+        emitSmoke(px - dx * 1.2f, py, pz - dz * 1.2f, 0.25f);
+    updateParticles(dt);
+
     // 6. lean into the turn (smoothly move roll toward the wanted value)
     float wantedRoll = 0;
     if (left_)  wantedRoll =  45;
@@ -396,12 +790,12 @@ void update(int value) {
     roll += (wantedRoll - roll) * 5 * dt;
 
     // 7. chase camera: wanted spot = behind the plane and a bit above
-    float wantX = px - dx * 14;
-    float wantY = py - dy * 14 + 4;
-    float wantZ = pz - dz * 14;
+    float wantX = px - dx * 8;
+    float wantY = py - dy * 8 + 2.5f;
+    float wantZ = pz - dz * 8;
     float camGround = getHeight(wantX, wantZ);
     if (camGround < 0) camGround = 0;
-    if (wantY < camGround + 2) wantY = camGround + 2;   // camera stays above the hills
+    if (wantY < camGround + 1.5f) wantY = camGround + 1.5f;   // camera stays above the hills
     if (snapCamera) {
         camX = wantX;  camY = wantY;  camZ = wantZ;
         snapCamera = false;
@@ -418,6 +812,7 @@ void update(int value) {
 void setKey(unsigned char key, bool held) {
     if (key == 'w' || key == 'W') faster = held;
     if (key == 's' || key == 'S') slower = held;
+    if (key == ' ') dropKey = held;
 }
 void keyboard(unsigned char key, int x, int y) {
     if (key == 27) exit(0);   // 27 = Esc
@@ -439,7 +834,7 @@ int main(int argc, char** argv) {
     glutInit(&argc, argv);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH);
     glutInitWindowSize(1000, 650);
-    glutCreateWindow("Flight Game - Step 6");
+    glutCreateWindow("Flight Game - Step 7");
     init();
     resetGame();
     glutDisplayFunc(display);
